@@ -10288,12 +10288,53 @@ impl Queue {
             && cmd.render.ta_prior_render != 0
     }
 
+    fn tier3_has_gpu_cmd(cmds: &[DecodedCmd]) -> bool {
+        cmds.iter().any(|c| {
+            let pkt = u32::from(c.pkt_type);
+            pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                || pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+        })
+    }
+
+    fn tier3_has_render_cmd(cmds: &[DecodedCmd]) -> bool {
+        cmds.iter()
+            .any(|c| u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER)
+    }
+
+    fn try_adopt_tier3_waits(
+        waits: &[Fence],
+        inputs: &[Fence],
+        vm_id: u32,
+        gen: u64,
+        no_query_access: bool,
+        allow_render_wait: bool,
+    ) -> Option<crate::v27_2_rt::Tier3HwWaits> {
+        let mut out = crate::v27_2_rt::Tier3HwWaits::new(gen);
+        for f in core::iter::Iterator::chain(waits.iter(), inputs.iter()) {
+            let signaled = shim::fence_is_signaled(f.raw());
+            if signaled {
+                if shim::fence_error(f.raw()) < 0 {
+                    return None;
+                }
+                continue;
+            }
+            if !out.adopt_fence(f, vm_id, no_query_access, allow_render_wait) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    #[inline(never)]
     fn submit_tier3_cmd(
         &self,
         g: &mut QueueInner,
         cmd: &DecodedCmd,
         ts_list: &mut KVec<(u32, KBox<TsDropNode>)>,
         pending_db: &mut u8,
+        ext_waits: &crate::v27_2_rt::Tier3HwWaits,
+        ext_applied_mask: &mut u8,
+        no_query_access: bool,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         use crate::v27_2_rt::Tier3Submit;
         let pkt = u32::from(cmd.pkt_type);
@@ -10302,34 +10343,11 @@ impl Queue {
         if !is_compute && !is_render {
             return Ok(Tier3Submit::Submitted(shim::fence_stub()));
         }
-        /* Honor explicit cross-engine dependencies (prior_render / prior_compute).
-         * Serialized userspace sets 1; independent commands set 0 and may overlap. */
-        let wait_other = (is_compute && Self::tier3_compute_waits_prior_render(cmd))
-            || (is_render && Self::tier3_render_waits_prior_compute(cmd));
-        if wait_other {
-            let other = if is_compute {
-                &g.tier3_render_fence
-            } else {
-                &g.tier3_comp_fence
-            };
-            if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
-                return Ok(Tier3Submit::Wait(f.clone()));
-            }
-        }
-        /* Tier3Runtime pipelines TA immediately ahead of prior FS without an
-         * FS->TA firmware barrier. When a render's vertex/tiling half depends
-         * on an earlier render (ta_prior_render != 0, e.g. fragment->vertex
-         * barriers where DRM_ASAHI_RENDER_FRAGMENT_BARRIERS is not set), wait
-         * for the prior render's FS fence before publishing TA. */
-        if Self::tier3_render_waits_prior_render(cmd) {
-            if let Some(f) = g
-                .tier3_render_fence
-                .as_ref()
-                .filter(|f| !shim::fence_is_signaled(f.raw()))
-            {
-                return Ok(Tier3Submit::Wait(f.clone()));
-            }
-        }
+        let gen = if ext_waits.gen() != 0 {
+            ext_waits.gen()
+        } else {
+            self.fw.tier3_source_gen().unwrap_or(0)
+        };
         let mut ts_node = ts_list
             .iter()
             .position(|(end, _)| *end == cmd.end_cons)
@@ -10340,6 +10358,32 @@ impl Queue {
                 .as_ref()
                 .filter(|f| !shim::fence_is_signaled(f.raw()))
                 .and(g.tier3_comp_qi);
+            let already_covered = sticky_qi.is_some_and(|qi| {
+                (*ext_applied_mask & (1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi])) != 0
+            });
+            let mut comp_waits = if !already_covered && !ext_waits.is_empty() {
+                *ext_waits
+            } else {
+                crate::v27_2_rt::Tier3HwWaits::new(gen)
+            };
+            let cmd_no_query = no_query_access
+                || (cmd.compute.compute_flags
+                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
+                    != 0;
+            if Self::tier3_compute_waits_prior_render(cmd) {
+                if let Some(f) = g
+                    .tier3_render_fence
+                    .as_ref()
+                    .filter(|f| !shim::fence_is_signaled(f.raw()))
+                {
+                    if gen == 0 || !comp_waits.adopt_fence(f, self.vm.id, cmd_no_query, true) {
+                        if let Some(ts) = ts_node {
+                            let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                        }
+                        return Ok(Tier3Submit::Wait(f.clone()));
+                    }
+                }
+            }
             let r = self.fw.submit_tier3_compute(
                 self.id,
                 &mut sticky_qi,
@@ -10348,14 +10392,61 @@ impl Queue {
                 cmd,
                 &mut ts_node,
                 pending_db,
+                &comp_waits,
             );
             if matches!(r, Ok(Tier3Submit::Submitted(_))) {
                 g.tier3_comp_qi = sticky_qi;
+                if let Some(qi) = sticky_qi {
+                    *ext_applied_mask |= 1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+                }
             }
             r
         } else {
+            let ta_bit = 1u8 << crate::v27_2_rt::TA_EVENT_SLOT;
+            let mut ta_waits = if (*ext_applied_mask & ta_bit) == 0 && !ext_waits.is_empty() {
+                *ext_waits
+            } else {
+                crate::v27_2_rt::Tier3HwWaits::new(gen)
+            };
+            let mut fs_waits = crate::v27_2_rt::Tier3HwWaits::new(gen);
+            /* On Tier 3 firmware 27.2, firmware writes fs_queue.fw_stamp inside
+             * FinalizeFragment ahead of post-processing teardown, so an opcode-4
+             * TA wait on FS_EVENT_SLOT can let a subsequent vertex stage read
+             * stale fragment SSBO writes. Keep #7123's cursor-gated CPU wait
+             * (fw_stamp + retired_cursor) for ta_prior_render != 0. */
+            if Self::tier3_render_waits_prior_render(cmd) {
+                if let Some(f) = g
+                    .tier3_render_fence
+                    .as_ref()
+                    .filter(|f| !shim::fence_is_signaled(f.raw()))
+                {
+                    if let Some(ts) = ts_node {
+                        let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                    }
+                    return Ok(Tier3Submit::Wait(f.clone()));
+                }
+            }
+            if Self::tier3_render_waits_prior_compute(cmd) {
+                if let Some(f) = g
+                    .tier3_comp_fence
+                    .as_ref()
+                    .filter(|f| !shim::fence_is_signaled(f.raw()))
+                {
+                    let target = if cmd.render.ta_prior_compute != 0 {
+                        &mut ta_waits
+                    } else {
+                        &mut fs_waits
+                    };
+                    if gen == 0 || !target.adopt_fence(f, self.vm.id, no_query_access, false) {
+                        if let Some(ts) = ts_node {
+                            let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                        }
+                        return Ok(Tier3Submit::Wait(f.clone()));
+                    }
+                }
+            }
             let mut allow_expand = true;
-            loop {
+            let r = loop {
                 let r = self.fw.submit_tier3_render(
                     &self.vm,
                     self.usc_exec_base,
@@ -10363,6 +10454,8 @@ impl Queue {
                     &mut ts_node,
                     pending_db,
                     allow_expand,
+                    &ta_waits,
+                    &fs_waits,
                 );
                 if matches!(r, Ok(Tier3Submit::ExpandRenderScratch)) {
                     match self.vm.expand_tier3_render_scratch() {
@@ -10378,7 +10471,11 @@ impl Queue {
                     }
                 }
                 break r;
+            };
+            if matches!(r, Ok(Tier3Submit::Submitted(_))) {
+                *ext_applied_mask |= ta_bit;
             }
+            r
         };
         if let Some(ts) = ts_node {
             if matches!(res, Ok(Tier3Submit::Wait(_) | Tier3Submit::Retry)) {
@@ -10395,15 +10492,198 @@ impl Queue {
         res
     }
 
+    #[inline(never)]
+    fn kick_tier3_deferred(&self) -> Result<Next> {
+        use crate::v27_2_rt::Tier3Submit;
+        let mut g = self.inner.lock();
+        let Some(mut d) = g.backlog[0].pop_front() else {
+            g.backlog[0].trim();
+            return Ok(TIER3_EMPTY_BACKLOG_NEXT);
+        };
+        if g.destroyed || self.vm.is_faulted() || !self.fw.is_healthy() {
+            let err = if g.destroyed {
+                ENODEV
+            } else if !self.fw.is_healthy() {
+                self.fw.stopped_error()
+            } else {
+                EIO
+            };
+            drop(g);
+            Self::resolve_tier3_deferred_many(d, &[], Some(err));
+            return Ok(Next::Done);
+        }
+        if let Some(g_f) = d.gate.take() {
+            if shim::fence_is_signaled(g_f.raw()) {
+                if shim::fence_error(g_f.raw()) < 0 {
+                    d.failed = true;
+                }
+            } else {
+                d.gate = Some(g_f.clone());
+                g.backlog[0].put_back(d);
+                return Ok(Next::Wait(g_f));
+            }
+        }
+        if d.failed {
+            drop(g);
+            Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+            return Ok(Next::Done);
+        }
+        let d_no_query = deferred_no_query_access(d.no_query_access, &d.cmds[d.next..]);
+        let ext_waits = match self.fw.tier3_source_gen().and_then(|gen| {
+            Self::try_adopt_tier3_waits(
+                &d.waits,
+                &d.inputs,
+                self.vm.id,
+                gen,
+                d_no_query,
+                !Self::tier3_has_render_cmd(&d.cmds[d.next..]),
+            )
+        }) {
+            Some(hw) if hw.is_empty() || Self::tier3_has_gpu_cmd(&d.cmds[d.next..]) => hw,
+            _ => {
+                if let Some(w) = d.pending_wait() {
+                    g.backlog[0].put_back(d);
+                    return Ok(Next::Wait(w));
+                }
+                if d.failed {
+                    drop(g);
+                    Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+                    return Ok(Next::Done);
+                }
+                crate::v27_2_rt::Tier3HwWaits::new(0)
+            }
+        };
+        if d.next < d.cmds.len() {
+            self.fw.poke_clpc();
+            self.vm.mark_binding_published();
+        }
+        let mut pending_db = 0u8;
+        let mut ext_applied_mask = 0u8;
+        let mut last_fence: Option<Fence> = None;
+        while d.next < d.cmds.len() {
+            match self.submit_tier3_cmd(
+                &mut g,
+                &d.cmds[d.next],
+                &mut d.ts_writes,
+                &mut pending_db,
+                &ext_waits,
+                &mut ext_applied_mask,
+                d_no_query,
+            ) {
+                Ok(Tier3Submit::Submitted(f)) => {
+                    last_fence = Some(f);
+                    d.next += 1;
+                }
+                Ok(Tier3Submit::Wait(wf)) => {
+                    let _ = self.fw.ring_tier3_doorbells(pending_db);
+                    if pending_db != 0 {
+                        self.fw.arm_progress_watchdog();
+                    }
+                    d.gate = Some(wf.clone());
+                    g.backlog[0].put_back(d);
+                    return Ok(Next::Wait(wf));
+                }
+                Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
+                    let _ = self.fw.ring_tier3_doorbells(pending_db);
+                    if pending_db != 0 {
+                        self.fw.arm_progress_watchdog();
+                    }
+                    g.backlog[0].put_back(d);
+                    return Ok(Next::Retry);
+                }
+                Err(e) => {
+                    let _ = self.fw.ring_tier3_doorbells(pending_db);
+                    if pending_db != 0 {
+                        self.fw.arm_progress_watchdog();
+                    }
+                    drop(g);
+                    Self::resolve_tier3_deferred_many(d, &[], Some(e));
+                    return Ok(Next::Done);
+                }
+            }
+        }
+        let db_res = self.fw.ring_tier3_doorbells(pending_db);
+        if pending_db != 0 {
+            self.fw.arm_progress_watchdog();
+        }
+        let (mut active, mut n) = Self::tier3_active_fences(&g);
+        if n == 0 {
+            if let Some(f) = last_fence {
+                active[0] = Some(f);
+                n = 1;
+            }
+        }
+        drop(g);
+        Self::resolve_tier3_deferred_many(d, &active[..n], db_res.err());
+        Ok(Next::Done)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn defer_tier3_kick(
+        &self,
+        g: &mut QueueInner,
+        cmds: &[DecodedCmd],
+        start_idx: usize,
+        gate: Option<Fence>,
+        mut waits: KVec<Fence>,
+        inputs: KVec<Fence>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+        kick_no_query_access: bool,
+        out: &mut OutFenceLease<'_>,
+    ) -> Result<Fence> {
+        let out_fence = out.fence.take().ok_or(ENOMEM)?;
+        g.backlog[0].reserve()?;
+        for f in inputs {
+            waits.push(f, GFP_KERNEL)?;
+        }
+        let mut rem_cmds: KVVec<DecodedCmd> =
+            KVVec::with_capacity(cmds.len().saturating_sub(start_idx), GFP_KERNEL)?;
+        for cmd in cmds.iter().skip(start_idx) {
+            DecodedCmd::push_into_capacity(&mut rem_cmds, cmd)?;
+        }
+        let ts_writes = core::mem::take(prepared_ts);
+        let was_idle = g.backlog[0].is_empty();
+        let deferred_fence = out_fence.defer();
+        let units = deferred_budget_units(rem_cmds.len(), waits.len(), 0);
+        let d = Deferred {
+            waits,
+            inputs: KVec::new(),
+            gate,
+            failed: false,
+            no_query_access: kick_no_query_access,
+            cmds: rem_cmds,
+            next: 0,
+            out: Some(deferred_fence.clone()),
+            replay: KVec::new(),
+            parked_at: 0,
+            lane: 0,
+            seq: 0,
+            after: None,
+            nowait_retries: 0,
+            ts_writes,
+            parts: None,
+            _charge: self.budget.charge(units),
+        };
+        let _ = g.backlog[0].push_back(d);
+        if was_idle {
+            if let Some(w) = g.worker.as_ref() {
+                w.kick();
+            }
+        }
+        Ok(deferred_fence)
+    }
+
     /// Tier 3 (G13/G14 firmware 27.2): async submission through `Tier3Runtime`'s IRQ-retired
     /// `StampSlot`s with non-blocking deferral onto `Queue`'s existing `Backlog` on waits,
     /// cross-engine transitions, VM handovers, or pool backpressure.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn kick_tier3(
-        &self, ring_prod: Option<u32>, pkt_buf: &mut [u8], mut waits: KVec<Fence>,
-        inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
-        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>,
+        &self, ring_prod: Option<u32>, pkt_buf: &mut [u8], kick_no_query_access: bool,
+        waits: KVec<Fence>, inputs: KVec<Fence>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         use crate::v27_2_rt::Tier3Submit;
         let _gate = match self.fw.enter_kick_gate() {
@@ -10418,87 +10698,7 @@ impl Queue {
         };
 
         let Some(prod_bytes) = ring_prod else {
-            let mut g = self.inner.lock();
-            let Some(mut d) = g.backlog[0].pop_front() else {
-                g.backlog[0].trim();
-                return Ok(TIER3_EMPTY_BACKLOG_NEXT);
-            };
-            if g.destroyed || self.vm.is_faulted() || !self.fw.is_healthy() {
-                let err = if g.destroyed {
-                    ENODEV
-                } else if !self.fw.is_healthy() {
-                    self.fw.stopped_error()
-                } else {
-                    EIO
-                };
-                drop(g);
-                Self::resolve_tier3_deferred_many(d, &[], Some(err));
-                return Ok(Next::Done);
-            }
-            if let Some(w) = d.pending_wait() {
-                g.backlog[0].put_back(d);
-                return Ok(Next::Wait(w));
-            }
-            if d.failed {
-                drop(g);
-                Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
-                return Ok(Next::Done);
-            }
-            if d.next < d.cmds.len() {
-                self.fw.poke_clpc();
-                self.vm.mark_binding_published();
-            }
-            let mut pending_db = 0u8;
-            let mut last_fence: Option<Fence> = None;
-            while d.next < d.cmds.len() {
-                let cmd = d.cmds[d.next].clone();
-                match self.submit_tier3_cmd(&mut g, &cmd, &mut d.ts_writes, &mut pending_db) {
-                    Ok(Tier3Submit::Submitted(f)) => {
-                        last_fence = Some(f);
-                        d.next += 1;
-                    }
-                    Ok(Tier3Submit::Wait(wf)) => {
-                        let _ = self.fw.ring_tier3_doorbells(pending_db);
-                        if pending_db != 0 {
-                            self.fw.arm_progress_watchdog();
-                        }
-                        d.gate = Some(wf.clone());
-                        g.backlog[0].put_back(d);
-                        return Ok(Next::Wait(wf));
-                    }
-                    Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
-                        let _ = self.fw.ring_tier3_doorbells(pending_db);
-                        if pending_db != 0 {
-                            self.fw.arm_progress_watchdog();
-                        }
-                        g.backlog[0].put_back(d);
-                        return Ok(Next::Retry);
-                    }
-                    Err(e) => {
-                        let _ = self.fw.ring_tier3_doorbells(pending_db);
-                        if pending_db != 0 {
-                            self.fw.arm_progress_watchdog();
-                        }
-                        drop(g);
-                        Self::resolve_tier3_deferred_many(d, &[], Some(e));
-                        return Ok(Next::Done);
-                    }
-                }
-            }
-            let db_res = self.fw.ring_tier3_doorbells(pending_db);
-            if pending_db != 0 {
-                self.fw.arm_progress_watchdog();
-            }
-            let (mut active, mut n) = Self::tier3_active_fences(&g);
-            if n == 0 {
-                if let Some(f) = last_fence {
-                    active[0] = Some(f);
-                    n = 1;
-                }
-            }
-            drop(g);
-            Self::resolve_tier3_deferred_many(d, &active[..n], db_res.err());
-            return Ok(Next::Done);
+            return self.kick_tier3_deferred();
         };
 
         let mut g = self.inner.lock();
@@ -10557,15 +10757,31 @@ impl Queue {
         let mut exec_res: Result = Ok(());
         let mut pending_db = 0u8;
 
-        if !waits.is_empty() || !inputs.is_empty() || !g.backlog[0].is_empty() {
+        let mut ext_waits = crate::v27_2_rt::Tier3HwWaits::new(0);
+        let mut ext_applied_mask = 0u8;
+        let mut must_defer = !g.backlog[0].is_empty();
+        if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
+            match self.fw.tier3_source_gen().and_then(|gen| {
+                Self::try_adopt_tier3_waits(
+                    &waits,
+                    &inputs,
+                    self.vm.id,
+                    gen,
+                    kick_no_query_access,
+                    !Self::tier3_has_render_cmd(&cmds),
+                )
+            }) {
+                Some(hw) if hw.is_empty() || Self::tier3_has_gpu_cmd(&cmds) => ext_waits = hw,
+                _ => must_defer = true,
+            }
+        }
+        if must_defer {
             defer_from = Some((0, None));
         } else if !cmds.is_empty() {
-            let has_render = cmds.iter().any(|c| {
-                u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
-            }) || g
-                .tier3_render_fence
-                .as_ref()
-                .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
+            let has_render = Self::tier3_has_render_cmd(&cmds)
+                || g.tier3_render_fence
+                    .as_ref()
+                    .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
             let has_compute = cmds.iter().any(|c| {
                 u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
             }) || g
@@ -10584,7 +10800,15 @@ impl Queue {
             self.fw.poke_clpc();
             self.vm.mark_binding_published();
             for (ci, cmd) in cmds.iter().enumerate() {
-                match self.submit_tier3_cmd(&mut g, cmd, prepared_ts, &mut pending_db) {
+                match self.submit_tier3_cmd(
+                    &mut g,
+                    cmd,
+                    prepared_ts,
+                    &mut pending_db,
+                    &ext_waits,
+                    &mut ext_applied_mask,
+                    kick_no_query_access,
+                ) {
                     Ok(Tier3Submit::Submitted(f)) => {
                         any_submitted = true;
                         last_fence = Some(f);
@@ -10625,48 +10849,17 @@ impl Queue {
         }
 
         if let Some((start_idx, gate)) = defer_from {
-            let defer_res: Result<Fence> = (|| {
-                let out_fence = out.fence.take().ok_or(ENOMEM)?;
-                g.backlog[0].reserve()?;
-                for f in inputs {
-                    waits.push(f, GFP_KERNEL)?;
-                }
-                let mut rem_cmds: KVVec<DecodedCmd> =
-                    KVVec::with_capacity(cmds.len().saturating_sub(start_idx), GFP_KERNEL)?;
-                for cmd in cmds.iter().skip(start_idx) {
-                    DecodedCmd::push_into_capacity(&mut rem_cmds, cmd)?;
-                }
-                let ts_writes = core::mem::take(prepared_ts);
-                let was_idle = g.backlog[0].is_empty();
-                let deferred_fence = out_fence.defer();
-                let units = deferred_budget_units(rem_cmds.len(), waits.len(), 0);
-                let d = Deferred {
-                    waits,
-                    inputs: KVec::new(),
-                    gate,
-                    failed: false,
-                    no_query_access: false,
-                    cmds: rem_cmds,
-                    next: 0,
-                    out: Some(deferred_fence.clone()),
-                    replay: KVec::new(),
-                    parked_at: 0,
-                    lane: 0,
-                    seq: 0,
-                    after: None,
-                    nowait_retries: 0,
-                    ts_writes,
-                    parts: None,
-                    _charge: self.budget.charge(units),
-                };
-                let _ = g.backlog[0].push_back(d);
-                if was_idle {
-                    if let Some(w) = g.worker.as_ref() {
-                        w.kick();
-                    }
-                }
-                Ok(deferred_fence)
-            })();
+            let defer_res = self.defer_tier3_kick(
+                &mut g,
+                &cmds,
+                start_idx,
+                gate,
+                waits,
+                inputs,
+                prepared_ts,
+                kick_no_query_access,
+                out,
+            );
             g.cmds_scratch = cmds;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
@@ -10709,7 +10902,16 @@ impl Queue {
         out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
-            return self.kick_tier3(ring_prod, pkt_buf, waits, inputs, prepared_ts, outputs, out);
+            return self.kick_tier3(
+                ring_prod,
+                pkt_buf,
+                kick_no_query_access,
+                waits,
+                inputs,
+                prepared_ts,
+                outputs,
+                out,
+            );
         }
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
